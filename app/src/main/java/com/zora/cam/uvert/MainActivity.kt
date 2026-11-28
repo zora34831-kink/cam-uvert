@@ -31,6 +31,10 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.camera.core.FocusMeteringAction
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -90,6 +94,7 @@ private fun CamUvertApp() {
     val context = LocalContext.current
     val view = LocalView.current
     val executor: Executor = remember { ContextCompat.getMainExecutor(context) }
+    val scope = rememberCoroutineScope()
     var permission by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
@@ -177,14 +182,14 @@ private fun CamUvertApp() {
                 }
             }
         }
-        gallery = result.sortedByDescending { it.date }
+        gallery = result.map { item -> if (item.name.startsWith("CAM_UVERT_LIVE")) item.copy(type = "LIVE PHOTO") else item }.sortedByDescending { it.date }
     }
 
     fun fileStamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
 
-    fun takeStill(prefix: String = "CAM_UVERT") {
+    fun takeStill(prefix: String = "CAM_UVERT", stampOverride: String? = null) {
         val capture = imageCapture ?: return
-        val stamp = fileStamp()
+        val stamp = stampOverride ?: fileStamp()
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "${prefix}_${stamp}.jpg")
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
@@ -206,9 +211,9 @@ private fun CamUvertApp() {
         })
     }
 
-    fun startVideo(live: Boolean = false) {
-        val video = videoCapture ?: return
-        val stamp = fileStamp()
+    fun startVideo(live: Boolean = false, stampOverride: String? = null): Boolean {
+        val video = videoCapture ?: return false
+        val stamp = stampOverride ?: fileStamp()
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, "CAM_UVERT_${if (live) "LIVE_" else "VIDEO_"}${stamp}.mp4")
             put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
@@ -225,10 +230,10 @@ private fun CamUvertApp() {
             }
         }
         isRecording = true
+        return true
     }
 
-    fun captureAction() {
-        if (captureBusy) return
+    fun performCapture() {
         when (mode) {
             ShootMode.PHOTO, ShootMode.PRO -> {
                 captureBusy = true
@@ -239,14 +244,35 @@ private fun CamUvertApp() {
             }
             ShootMode.LIVE -> {
                 captureBusy = true
-                startVideo(live = true)
-                takeStill("CAM_UVERT_LIVE")
-                // The short motion clip is saved beside its still image.
-                // Stop after a brief post-shutter moment.
-                kotlinx.coroutines.MainScope().launch {
-                    delay(2200)
+                val pairStamp = fileStamp()
+                if (!startVideo(live = true, stampOverride = pairStamp)) {
+                    captureBusy = false
+                    notice = "LIVE PHOTO TIDAK DIDUKUNG"
+                    return
+                }
+                // Let CameraX begin the motion clip before taking its paired still.
+                scope.launch {
+                    delay(350)
+                    takeStill("CAM_UVERT_LIVE", pairStamp)
+                    delay(1850)
                     recording?.stop()
                 }
+            }
+        }
+    }
+
+    fun captureAction() {
+        if (captureBusy || countdown > 0) return
+        if (timer == 0 || mode == ShootMode.VIDEO && isRecording) {
+            performCapture()
+        } else {
+            scope.launch {
+                for (seconds in timer downTo 1) {
+                    countdown = seconds
+                    delay(1000)
+                }
+                countdown = 0
+                performCapture()
             }
         }
     }
@@ -279,6 +305,21 @@ private fun CamUvertApp() {
             }
         }
 
+        Box(Modifier.fillMaxSize().pointerInput(camera, previewView) {
+            detectTapGestures { tap ->
+                val point = previewView?.meteringPointFactory?.createPoint(tap.x, tap.y)
+                if (point != null) {
+                    val action = FocusMeteringAction.Builder(point).build()
+                    camera?.cameraControl?.startFocusAndMetering(action)
+                    notice = "FOKUS DIATUR"
+                }
+            }
+        })
+
+        if (countdown > 0) {
+            Text(countdown.toString(), modifier = Modifier.align(Alignment.Center), color = Color.White, fontSize = 88.sp, fontWeight = FontWeight.Light)
+        }
+
         Row(
             Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(start = 22.dp, end = 16.dp, top = 42.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -289,10 +330,11 @@ private fun CamUvertApp() {
                 Text("Capture Every Moment", color = Color.White.copy(alpha = .72f), fontSize = 11.sp)
             }
             Row(
-                Modifier.background(glass, CircleShape).padding(horizontal = 5.dp),
+                Modifier.background(glass, CircleShape).border(BorderStroke(1.dp, Line), CircleShape).padding(horizontal = 5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 GlassIcon(if (flash) Icons.Default.FlashOn else Icons.Default.FlashOff, "Flash", light) { flash = !flash }
+                GlassIcon(Icons.Default.Timer, "Timer ${if (timer == 0) "mati" else "${timer}s"}", light) { timer = when (timer) { 0 -> 3; 3 -> 10; else -> 0 } }
                 GlassIcon(Icons.Default.GridOn, "Grid", light) { grid = !grid }
                 GlassIcon(if (light) Icons.Default.DarkMode else Icons.Default.LightMode, "Tema", light) { light = !light }
             }
@@ -315,7 +357,8 @@ private fun CamUvertApp() {
                 }, valueRange = -3f..3f, steps = 5, modifier = Modifier.padding(horizontal = 22.dp))
             }
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+                Modifier.fillMaxWidth().padding(horizontal = 22.dp)
+                    .background(glass, CircleShape).border(BorderStroke(1.dp, Line), CircleShape).padding(4.dp),
                 horizontalArrangement = Arrangement.Center,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -360,7 +403,8 @@ private fun CamUvertApp() {
                 val shutterScale by animateFloatAsState(if (captureBusy) .9f else 1f, animationSpec = spring(), label = "shutter")
                 Box(
                     Modifier.size(82.dp).scale(shutterScale)
-                        .background(Color.White.copy(alpha = .18f), CircleShape)
+                        .background(Color.White.copy(alpha = .12f), CircleShape)
+                        .border(BorderStroke(1.dp, Color.White.copy(alpha = .75f)), CircleShape)
                         .padding(7.dp)
                         .background(if (isRecording) Color(0xFFFF5555) else Color.White, CircleShape)
                         .clickable {
@@ -433,7 +477,7 @@ private fun GlassIcon(
         modifier = Modifier.size(size).background(
             if (light) Color(0xBDEAF3F8) else Color(0x661C2B3B),
             CircleShape
-        )
+        ).border(BorderStroke(1.dp, if (light) Color(0xAAFFFFFF) else Line), CircleShape)
     ) {
         Icon(icon, description, tint = if (light) Color(0xFF152737) else Color.White, modifier = Modifier.size(21.dp))
     }
