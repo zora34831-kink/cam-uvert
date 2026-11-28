@@ -375,7 +375,7 @@ private fun CamUvertApp() {
                         Box(Modifier.size(25.dp).background(Color(0xFF172432), CircleShape))
                     }
                 }
-                GlassIcon(Icons.Default.Cameraswitch, "Ganti kamera", light, size = 48) {
+                GlassIcon(Icons.Default.Cameraswitch, "Ganti kamera", light, size = 48.dp) {
                     if (!isRecording) lens = if (lens == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
                 }
             }
