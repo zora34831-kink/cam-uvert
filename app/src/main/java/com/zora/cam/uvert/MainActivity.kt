@@ -353,7 +353,7 @@ private fun CamUvertApp() {
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                GlassIcon(Icons.Default.PhotoLibrary, "Galeri", light, size = 48) {
+                GlassIcon(Icons.Default.PhotoLibrary, "Galeri", light, size = 48.dp) {
                     refreshGallery()
                     galleryOpen = true
                 }
