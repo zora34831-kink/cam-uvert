@@ -2,21 +2,39 @@ package com.zora.cam.uvert
 
 import android.Manifest
 import android.content.ContentValues
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.video.MediaStoreOutputOptions
+import androidx.camera.video.Quality
+import androidx.camera.video.QualitySelector
+import androidx.camera.video.Recorder
+import androidx.camera.video.Recording
+import androidx.camera.video.VideoCapture
+import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,170 +43,397 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executor
 
-private val Night = Color(0xFF080D14)
-private val Glass = Color(0xCC172330)
-private val Accent = Color(0xFF9AEAFF)
+private val Ink = Color(0xFF070B12)
+private val Ice = Color(0xFFEAFBFF)
+private val Cyan = Color(0xFF8CEBFF)
+private val Glass = Color(0xA91B2938)
+private val Line = Color(0x55FFFFFF)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { CameraScreen() }
+        window.statusBarColor = android.graphics.Color.TRANSPARENT
+        window.navigationBarColor = android.graphics.Color.TRANSPARENT
+        window.decorView.systemUiVisibility =
+            android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+            android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+            android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        setContent { CamUvertApp() }
     }
 }
 
+private enum class ShootMode(val label: String) {
+    PHOTO("FOTO"), LIVE("LIVE"), VIDEO("VIDEO"), PRO("PRO")
+}
+
+private data class GalleryEntry(val uri: Uri, val name: String, val type: String, val date: Long)
+
 @Composable
-private fun CameraScreen() {
+private fun CamUvertApp() {
     val context = LocalContext.current
-    var hasPermission by remember {
+    val view = LocalView.current
+    val executor: Executor = remember { ContextCompat.getMainExecutor(context) }
+    var permission by remember {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
-    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { hasPermission = it }
+    val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permission = it
+    }
+    var previewView by remember { mutableStateOf<PreviewView?>(null) }
+    var imageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
+    var camera by remember { mutableStateOf<Camera?>(null) }
+    var provider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var lens by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+    var mode by remember { mutableStateOf(ShootMode.PHOTO) }
     var flash by remember { mutableStateOf(false) }
-    var lightMode by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("CAM UVERT") }
-    var capture by remember { mutableStateOf<ImageCapture?>(null) }
-    var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
-    val bg = if (lightMode) Color(0xFFF1F5F8) else Night
-    val fg = if (lightMode) Color(0xFF101923) else Color.White
+    var grid by remember { mutableStateOf(false) }
+    var proPanel by remember { mutableStateOf(false) }
+    var light by remember { mutableStateOf(false) }
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var exposure by remember { mutableIntStateOf(0) }
+    var timer by remember { mutableIntStateOf(0) }
+    var countdown by remember { mutableIntStateOf(0) }
+    var recording by remember { mutableStateOf<Recording?>(null) }
+    var isRecording by remember { mutableStateOf(false) }
+    var galleryOpen by remember { mutableStateOf(false) }
+    var gallery by remember { mutableStateOf<List<GalleryEntry>>(emptyList()) }
+    var notice by remember { mutableStateOf("CAPTURE EVERY MOMENT") }
+    var captureBusy by remember { mutableStateOf(false) }
+    val background = if (light) Color(0xFFE8F0F5) else Ink
+    val foreground = if (light) Color(0xFF142331) else Ice
+    val glass = if (light) Color(0xBDECF5FA) else Glass
 
-    LaunchedEffect(hasPermission, lens, flash) {
-        if (!hasPermission) return@LaunchedEffect
+    fun bindCamera(pv: PreviewView) {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
-            val provider = future.get()
-            cameraProvider = provider
-            val preview = Preview.Builder().build()
+            val p = future.get()
+            provider = p
+            val preview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
             val photo = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setFlashMode(if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF)
                 .build()
-            val selector = CameraSelector.Builder().requireLensFacing(lens).build()
+            val recorder = Recorder.Builder()
+                .setQualitySelector(QualitySelector.from(Quality.FHD, androidx.camera.video.FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)))
+                .build()
+            val video = VideoCapture.withOutput(recorder)
             try {
-                provider.unbindAll()
-                val previewView = previewViewRef
-                if (previewView != null) {
-                    preview.setSurfaceProvider(previewView.surfaceProvider)
-                    provider.bindToLifecycle(context as ComponentActivity, selector, preview, photo)
-                    capture = photo
-                }
+                p.unbindAll()
+                val selector = CameraSelector.Builder().requireLensFacing(lens).build()
+                camera = p.bindToLifecycle(context as ComponentActivity, selector, preview, photo, video)
+                imageCapture = photo
+                videoCapture = video
+                camera?.cameraControl?.setZoomRatio(zoom)
+                camera?.cameraControl?.setExposureCompensationIndex(exposure)
             } catch (_: Exception) {
-                message = "Kamera tidak tersedia"
+                notice = "Kamera tidak mendukung konfigurasi ini"
             }
-        }, ContextCompat.getMainExecutor(context))
+        }, executor)
     }
 
-    var previewView by remember { mutableStateOf<PreviewView?>(null) }
+    LaunchedEffect(previewView, permission, lens, flash) {
+        val pv = previewView
+        if (permission && pv != null) bindCamera(pv)
+    }
 
-    Box(Modifier.fillMaxSize().background(bg)) {
-        if (hasPermission) {
+    fun refreshGallery() {
+        val result = mutableListOf<GalleryEntry>()
+        val collections = listOf(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI to "FOTO",
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI to "VIDEO"
+        )
+        collections.forEach { (collection, type) ->
+            context.contentResolver.query(
+                collection,
+                arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.DATE_ADDED),
+                "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?",
+                arrayOf("%Pictures/CAM UVERT%"),
+                "${MediaStore.MediaColumns.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val idColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
+                val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
+                while (cursor.moveToNext()) {
+                    val itemUri = Uri.withAppendedPath(collection, cursor.getLong(idColumn).toString())
+                    result += GalleryEntry(itemUri, cursor.getString(nameColumn) ?: "CAM UVERT", type, cursor.getLong(dateColumn))
+                }
+            }
+        }
+        gallery = result.sortedByDescending { it.date }
+    }
+
+    fun fileStamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+    fun takeStill(prefix: String = "CAM_UVERT") {
+        val capture = imageCapture ?: return
+        val stamp = fileStamp()
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "${prefix}_${stamp}.jpg")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CAM UVERT")
+        }
+        val output = ImageCapture.OutputFileOptions.Builder(
+            context.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+        ).build()
+        capture.takePicture(output, executor, object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(result: ImageCapture.OutputFileResults) {
+                notice = if (prefix == "CAM_UVERT_LIVE") "LIVE PHOTO TERSIMPAN" else "FOTO TERSIMPAN"
+                captureBusy = false
+                refreshGallery()
+            }
+            override fun onError(exception: ImageCaptureException) {
+                notice = "GAGAL MENYIMPAN FOTO"
+                captureBusy = false
+            }
+        })
+    }
+
+    fun startVideo(live: Boolean = false) {
+        val video = videoCapture ?: return
+        val stamp = fileStamp()
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "CAM_UVERT_${if (live) "LIVE_" else "VIDEO_"}${stamp}.mp4")
+            put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CAM UVERT")
+        }
+        val output = MediaStoreOutputOptions.Builder(context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+            .setContentValues(values).build()
+        recording = video.output.prepareRecording(context, output).start(executor) { event ->
+            if (event is VideoRecordEvent.Finalize) {
+                isRecording = false
+                recording = null
+                notice = if (event.hasError()) "VIDEO GAGAL DISIMPAN" else if (live) "LIVE PHOTO TERSIMPAN" else "VIDEO TERSIMPAN"
+                refreshGallery()
+            }
+        }
+        isRecording = true
+    }
+
+    fun captureAction() {
+        if (captureBusy) return
+        when (mode) {
+            ShootMode.PHOTO, ShootMode.PRO -> {
+                captureBusy = true
+                takeStill()
+            }
+            ShootMode.VIDEO -> {
+                if (isRecording) recording?.stop() else startVideo()
+            }
+            ShootMode.LIVE -> {
+                captureBusy = true
+                startVideo(live = true)
+                takeStill("CAM_UVERT_LIVE")
+                // The short motion clip is saved beside its still image.
+                // Stop after a brief post-shutter moment.
+                kotlinx.coroutines.MainScope().launch {
+                    delay(2200)
+                    recording?.stop()
+                }
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize().background(background)) {
+        if (permission) {
             AndroidView(
-                factory = { ctx -> PreviewView(ctx).also { it.scaleType = PreviewView.ScaleType.FILL_CENTER; previewView = it } },
+                factory = { ctx -> PreviewView(ctx).apply {
+                    scaleType = PreviewView.ScaleType.FILL_CENTER
+                    implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+                    previewView = this
+                } },
                 modifier = Modifier.fillMaxSize(),
                 update = { previewView = it }
             )
-            LaunchedEffect(previewView, hasPermission, lens, flash) {
-                val view = previewView ?: return@LaunchedEffect
-                val future = ProcessCameraProvider.getInstance(context)
-                future.addListener({
-                    val provider = future.get()
-                    val preview = Preview.Builder().build().also { it.setSurfaceProvider(view.surfaceProvider) }
-                    val photo = ImageCapture.Builder()
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                        .setFlashMode(if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF)
-                        .build()
-                    try {
-                        provider.unbindAll()
-                        provider.bindToLifecycle(context as ComponentActivity, CameraSelector.Builder().requireLensFacing(lens).build(), preview, photo)
-                        capture = photo
-                        cameraProvider = provider
-                    } catch (_: Exception) { message = "Kamera tidak tersedia" }
-                }, ContextCompat.getMainExecutor(context))
+            if (grid) {
+                Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.SpaceEvenly) {
+                    repeat(2) { Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = .32f))) }
+                }
+                Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                    repeat(2) { Box(Modifier.fillMaxHeight().width(1.dp).background(Color.White.copy(alpha = .32f))) }
+                }
             }
         } else {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(Icons.Default.CameraAlt, null, tint = fg, modifier = Modifier.size(54.dp))
-                Spacer(Modifier.height(14.dp))
-                Text("Izinkan akses kamera untuk mulai", color = fg)
-                Spacer(Modifier.height(12.dp))
-                Button(onClick = { permission.launch(Manifest.permission.CAMERA) }) { Text("Izinkan kamera") }
+                Icon(Icons.Default.CameraAlt, null, tint = foreground, modifier = Modifier.size(48.dp))
+                Spacer(Modifier.height(16.dp))
+                Text("Izinkan kamera untuk mulai", color = foreground)
+                Button(onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) }) { Text("IZINKAN KAMERA") }
             }
         }
 
         Row(
-            Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(horizontal = 20.dp, vertical = 22.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(start = 22.dp, end = 16.dp, top = 42.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Column {
-                Text("CAM UVERT", color = Color.White, fontSize = 19.sp)
+                Text("CAM UVERT", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.4.sp)
                 Text("Capture Every Moment", color = Color.White.copy(alpha = .72f), fontSize = 11.sp)
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                IconButton(onClick = { flash = !flash }) {
-                    Icon(if (flash) Icons.Default.FlashOn else Icons.Default.FlashOff, "Flash", tint = Color.White)
-                }
-                IconButton(onClick = { lightMode = !lightMode }) {
-                    Icon(if (lightMode) Icons.Default.DarkMode else Icons.Default.LightMode, "Tema", tint = Color.White)
-                }
+            Row(
+                Modifier.background(glass, CircleShape).padding(horizontal = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlassIcon(if (flash) Icons.Default.FlashOn else Icons.Default.FlashOff, "Flash", light) { flash = !flash }
+                GlassIcon(Icons.Default.GridOn, "Grid", light) { grid = !grid }
+                GlassIcon(if (light) Icons.Default.DarkMode else Icons.Default.LightMode, "Tema", light) { light = !light }
             }
         }
 
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .background(Glass, RoundedCornerShape(topStart = 30.dp, topEnd = 30.dp))
-                .padding(horizontal = 24.dp, vertical = 22.dp),
+                .background(Brush.verticalGradient(listOf(Color.Transparent, Color(0xD908111B), Color(0xF20A121D))))
+                .padding(bottom = 22.dp, top = 46.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Text(message, color = Color.White.copy(alpha = .8f), fontSize = 12.sp)
-            Spacer(Modifier.height(20.dp))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { message = "Galeri akan tersedia pada pembaruan berikutnya" }) {
-                    Icon(Icons.Default.PhotoLibrary, "Galeri", tint = Color.White, modifier = Modifier.size(27.dp))
+            if (mode == ShootMode.PRO && proPanel) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("EV  ${if (exposure > 0) "+" else ""}$exposure", color = Color.White, fontSize = 12.sp)
+                    Text("ZOOM  ${"%.1f".format(zoom)}×", color = Color.White, fontSize = 12.sp)
                 }
-                IconButton(
-                    onClick = {
-                        val photo = capture ?: return@IconButton
-                        val name = "CAM_UVERT_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".jpg"
-                        val values = ContentValues().apply {
-                            put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                            put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/CAM UVERT")
-                        }
-                        val options = ImageCapture.OutputFileOptions.Builder(
-                            context.contentResolver, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
-                        ).build()
-                        photo.takePicture(options, ContextCompat.getMainExecutor(context), object : ImageCapture.OnImageSavedCallback {
-                            override fun onImageSaved(result: ImageCapture.OutputFileResults) { message = "Foto tersimpan • Pictures/CAM UVERT" }
-                            override fun onError(exception: ImageCaptureException) { message = "Gagal menyimpan foto" }
-                        })
-                    },
-                    modifier = Modifier.size(76.dp).background(Color.White, CircleShape)
-                ) {
-                    Box(Modifier.size(62.dp).background(Color(0xFF101820), CircleShape), contentAlignment = Alignment.Center) {
-                        Icon(Icons.Default.CameraAlt, "Ambil foto", tint = Accent, modifier = Modifier.size(30.dp))
-                    }
-                }
-                IconButton(onClick = {
-                    lens = if (lens == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
-                }) {
-                    Icon(Icons.Default.Cameraswitch, "Ganti kamera", tint = Color.White, modifier = Modifier.size(29.dp))
+                Slider(value = exposure.toFloat(), onValueChange = {
+                    exposure = it.toInt()
+                    camera?.cameraControl?.setExposureCompensationIndex(exposure)
+                }, valueRange = -3f..3f, steps = 5, modifier = Modifier.padding(horizontal = 22.dp))
+            }
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 22.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ShootMode.values().forEach { item ->
+                    val selected = mode == item
+                    Text(
+                        item.label,
+                        color = if (selected) Cyan else Color.White.copy(alpha = .62f),
+                        fontSize = 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        modifier = Modifier
+                            .background(if (selected) Color.White.copy(alpha = .13f) else Color.Transparent, CircleShape)
+                            .clickable { mode = item; proPanel = item == ShootMode.PRO }
+                            .padding(horizontal = 15.dp, vertical = 10.dp)
+                    )
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            Text("FOTO", color = Accent, fontSize = 11.sp, letterSpacing = 3.sp)
+            Spacer(Modifier.height(15.dp))
+            if (mode != ShootMode.VIDEO) {
+                Slider(
+                    value = zoom.coerceIn(1f, 5f),
+                    onValueChange = {
+                        zoom = it
+                        camera?.cameraControl?.setZoomRatio(it)
+                    },
+                    valueRange = 1f..5f,
+                    modifier = Modifier.fillMaxWidth(.72f).height(24.dp)
+                )
+            } else {
+                Text(if (isRecording) "● MEREKAM VIDEO" else "VIDEO • FHD OTOMATIS", color = if (isRecording) Color(0xFFFF6868) else Color.White, fontSize = 11.sp)
+            }
+            Spacer(Modifier.height(15.dp))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 34.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                GlassIcon(Icons.Default.PhotoLibrary, "Galeri", light, size = 48) {
+                    refreshGallery()
+                    galleryOpen = true
+                }
+                val shutterScale by animateFloatAsState(if (captureBusy) .9f else 1f, animationSpec = spring(), label = "shutter")
+                Box(
+                    Modifier.size(82.dp).scale(shutterScale)
+                        .background(Color.White.copy(alpha = .18f), CircleShape)
+                        .padding(7.dp)
+                        .background(if (isRecording) Color(0xFFFF5555) else Color.White, CircleShape)
+                        .clickable {
+                            view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                            captureAction()
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (mode == ShootMode.VIDEO && isRecording) {
+                        Box(Modifier.size(25.dp).background(Color(0xFFFF5555), RoundedCornerShape(6.dp)))
+                    } else {
+                        Box(Modifier.size(25.dp).background(Color(0xFF172432), CircleShape))
+                    }
+                }
+                GlassIcon(Icons.Default.Cameraswitch, "Ganti kamera", light, size = 48) {
+                    if (!isRecording) lens = if (lens == CameraSelector.LENS_FACING_BACK) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK
+                }
+            }
+            Spacer(Modifier.height(13.dp))
+            Text(notice, color = Color.White.copy(alpha = .72f), fontSize = 10.sp, letterSpacing = 1.6.sp)
+        }
+
+        if (galleryOpen) {
+            AlertDialog(
+                onDismissRequest = { galleryOpen = false },
+                containerColor = if (light) Color(0xFFF3F8FB) else Color(0xF0182634),
+                title = { Text("GALERI CAM UVERT", color = foreground) },
+                text = {
+                    if (gallery.isEmpty()) Text("Belum ada foto atau video.", color = foreground)
+                    else LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                        items(gallery) { entry ->
+                            Row(
+                                Modifier.fillMaxWidth().clickable {
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(entry.uri, if (entry.type == "FOTO") "image/*" else "video/*")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    runCatching { context.startActivity(intent) }
+                                    galleryOpen = false
+                                }.padding(vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(if (entry.type == "FOTO") Icons.Default.Image else Icons.Default.PlayCircle, null, tint = Cyan)
+                                Spacer(Modifier.width(12.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(entry.name, color = foreground, maxLines = 1)
+                                    Text(entry.type, color = foreground.copy(alpha = .6f), fontSize = 10.sp)
+                                }
+                                Icon(Icons.Default.OpenInNew, null, tint = foreground.copy(alpha = .6f))
+                            }
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { galleryOpen = false }) { Text("TUTUP") } }
+            )
         }
     }
 }
 
-private var previewViewRef: PreviewView? = null
+@Composable
+private fun GlassIcon(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    light: Boolean,
+    size: androidx.compose.ui.unit.Dp = 42.dp,
+    onClick: () -> Unit
+) {
+    IconButton(
+        onClick = onClick,
+        modifier = Modifier.size(size).background(
+            if (light) Color(0xBDEAF3F8) else Color(0x661C2B3B),
+            CircleShape
+        )
+    ) {
+        Icon(icon, description, tint = if (light) Color(0xFF152737) else Color.White, modifier = Modifier.size(21.dp))
+    }
+}
