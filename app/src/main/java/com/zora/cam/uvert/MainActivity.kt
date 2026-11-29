@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.provider.MediaStore
 import android.view.HapticFeedbackConstants
+import android.hardware.camera2.CaptureRequest
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -35,6 +36,7 @@ import androidx.compose.foundation.border
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -113,6 +115,9 @@ private fun CamUvertApp() {
     var proPanel by remember { mutableStateOf(false) }
     var light by remember { mutableStateOf(false) }
     var zoom by remember { mutableFloatStateOf(1f) }
+    var minZoom by remember { mutableFloatStateOf(1f) }
+    var maxZoom by remember { mutableFloatStateOf(5f) }
+    var stabilizer by remember { mutableStateOf(true) }
     var exposure by remember { mutableIntStateOf(0) }
     var timer by remember { mutableIntStateOf(0) }
     var countdown by remember { mutableIntStateOf(0) }
@@ -131,7 +136,9 @@ private fun CamUvertApp() {
         future.addListener({
             val p = future.get()
             provider = p
-            val preview = Preview.Builder().build().also { it.setSurfaceProvider(pv.surfaceProvider) }
+            val previewBuilder = Preview.Builder()
+            Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, if (stabilizer) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            val preview = previewBuilder.build().also { it.setSurfaceProvider(pv.surfaceProvider) }
             val photo = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                 .setFlashMode(if (flash) ImageCapture.FLASH_MODE_ON else ImageCapture.FLASH_MODE_OFF)
@@ -146,6 +153,10 @@ private fun CamUvertApp() {
                 camera = p.bindToLifecycle(context as ComponentActivity, selector, preview, photo, video)
                 imageCapture = photo
                 videoCapture = video
+                val zoomInfo = camera?.cameraInfo?.zoomState?.value
+                minZoom = zoomInfo?.minZoomRatio ?: 1f
+                maxZoom = zoomInfo?.maxZoomRatio ?: 5f
+                zoom = zoom.coerceIn(minZoom, maxZoom)
                 camera?.cameraControl?.setZoomRatio(zoom)
                 camera?.cameraControl?.setExposureCompensationIndex(exposure)
             } catch (_: Exception) {
@@ -154,7 +165,7 @@ private fun CamUvertApp() {
         }, executor)
     }
 
-    LaunchedEffect(previewView, permission, lens, flash) {
+    LaunchedEffect(previewView, permission, lens, flash, stabilizer) {
         val pv = previewView
         if (permission && pv != null) bindCamera(pv)
     }
@@ -336,6 +347,7 @@ private fun CamUvertApp() {
                 GlassIcon(if (flash) Icons.Default.FlashOn else Icons.Default.FlashOff, "Flash", light) { flash = !flash }
                 GlassIcon(Icons.Default.Timer, "Timer ${if (timer == 0) "mati" else "${timer}s"}", light) { timer = when (timer) { 0 -> 3; 3 -> 10; else -> 0 } }
                 GlassIcon(Icons.Default.GridOn, "Grid", light) { grid = !grid }
+                GlassIcon(Icons.Default.Videocam, if (stabilizer) "Stabilizer ON" else "Stabilizer OFF", light) { stabilizer = !stabilizer; notice = if (stabilizer) "STABILIZER AKTIF" else "STABILIZER NONAKTIF" }
                 GlassIcon(if (light) Icons.Default.DarkMode else Icons.Default.LightMode, "Tema", light) { light = !light }
             }
         }
@@ -378,15 +390,29 @@ private fun CamUvertApp() {
             }
             Spacer(Modifier.height(15.dp))
             if (mode != ShootMode.VIDEO) {
-                Slider(
-                    value = zoom.coerceIn(1f, 5f),
-                    onValueChange = {
-                        zoom = it
-                        camera?.cameraControl?.setZoomRatio(it)
-                    },
-                    valueRange = 1f..5f,
-                    modifier = Modifier.fillMaxWidth(.72f).height(24.dp)
-                )
+                Row(Modifier.fillMaxWidth().padding(horizontal = 34.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    listOf(0.5f, 1f, 2f, 3f).forEach { preset ->
+                        val supported = preset >= minZoom && preset <= maxZoom
+                        val selected = kotlin.math.abs(zoom - preset) < 0.06f
+                        Text(
+                            text = if (preset == 0.5f) "0.5×" else preset.toInt().toString() + "×",
+                            color = if (!supported) Color.White.copy(alpha = .3f) else if (selected) Cyan else Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 7.dp)
+                                .background(if (selected) Color.White.copy(alpha = .16f) else Color.Transparent, CircleShape)
+                                .clickable(enabled = supported && !isRecording) {
+                                    zoom = preset
+                                    camera?.cameraControl?.setZoomRatio(preset)
+                                    notice = if (preset == 0.5f) "ULTRA WIDE 0.5×" else "ZOOM " + preset + "×"
+                                }.padding(horizontal = 8.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+                Slider(value = zoom.coerceIn(minZoom, maxZoom), onValueChange = {
+                    zoom = it
+                    camera?.cameraControl?.setZoomRatio(it)
+                }, valueRange = minZoom..maxZoom.coerceAtLeast(minZoom + 0.01f), modifier = Modifier.fillMaxWidth(.72f).height(24.dp), enabled = !isRecording)
             } else {
                 Text(if (isRecording) "● MEREKAM VIDEO" else "VIDEO • FHD OTOMATIS", color = if (isRecording) Color(0xFFFF6868) else Color.White, fontSize = 11.sp)
             }
